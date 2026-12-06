@@ -14,6 +14,27 @@ IST = timezone(timedelta(hours=5, minutes=30))
 STALE_RUNNING_MINUTES = 30
 RETRY_DELAY_SECONDS = 3.0
 
+# Tanishq's firewall temporarily blocks a server that sends too many requests. Go slowly,
+# and when a run of SKUs in a row comes back blocked, pause; if it is still blocked after
+# the pauses, stop so the workflow can start again on a different GitHub server.
+PACE_SECONDS = (4.0, 8.0)  # wait between SKUs
+BLOCK_STREAK_LIMIT = 8  # blocked SKUs in a row before pausing
+BLOCK_COOLDOWN_MINUTES = 15
+MAX_COOLDOWNS = 2
+CRASH_STREAK_LIMIT = 5  # unexpected errors in a row (e.g. Supabase down) before giving up
+MIN_SUCCESS_RATE = 0.2  # below this (with enough SKUs tried) the run counts as blocked
+MIN_TRIED_FOR_RATE = 20
+EXIT_BLOCKED = 2  # tells the workflow to retry on a new server
+BLOCK_MARKERS = ("http 403", "http 429", "no price found on page")
+
+
+def _is_blocked(payload: Dict[str, Any]) -> bool:
+    """A refused request (403/429) or a page with no price, which is what the block page looks like."""
+    if payload.get("scrape_status") != "error":
+        return False
+    err = (payload.get("scrape_error") or "").lower()
+    return any(marker in err for marker in BLOCK_MARKERS)
+
 
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
@@ -118,7 +139,7 @@ def _market_rows(client: Any, codes: List[str]) -> Dict[str, Dict[str, Any]]:
     for i in range(0, len(codes), LOOKUP_CHUNK):
         resp = (
             client.table("sku_market_data")
-            .select("sku_code, product_url, scraped_at")
+            .select("sku_code, product_url, scraped_at, scrape_status, price, stock_status")
             .in_("sku_code", codes[i : i + LOOKUP_CHUNK])
             .execute()
         )
@@ -137,14 +158,21 @@ def _last_noon_ist_utc() -> datetime:
 
 
 def _stale_targets(client: Any, codes: List[str], cutoff_utc: datetime) -> List[Dict[str, Optional[str]]]:
-    """Codes never scraped, or scraped before the cutoff. Never-scraped first, then oldest first."""
+    """Codes with no data yet, or scraped before the cutoff. No-data first, then oldest first.
+
+    A SKU whose only scrape failed (e.g. blocked) has a scraped_at but no price or stock;
+    it still counts as having no data, so a retry run picks it up the same day.
+    """
     market = _market_rows(client, codes)
     never, stale = [], []
     for code in codes:
         row = market.get(code)
         scraped_dt = _parse_iso(row.get("scraped_at")) if row else None
         item = {"sku_code": code, "product_url": row.get("product_url") if row else None}
-        if scraped_dt is None:
+        no_data = bool(row) and row.get("scrape_status") == "error" and row.get("price") is None and (
+            row.get("stock_status") in (None, "unknown")
+        )
+        if scraped_dt is None or no_data:
             never.append(item)
         elif scraped_dt < cutoff_utc:
             stale.append((scraped_dt, item))
@@ -285,8 +313,9 @@ def _process_sku(
 
     payload = _attempt_scrape(sku_code, cached_url)
 
-    # Automatic 1x retry after 3s on transient error
-    if payload["scrape_status"] == "error":
+    # Automatic 1x retry after 3s on transient error (not when blocked: retrying at once
+    # only adds requests while the firewall is refusing them)
+    if payload["scrape_status"] == "error" and not _is_blocked(payload):
         time.sleep(RETRY_DELAY_SECONDS)
         payload = _attempt_scrape(sku_code, cached_url)
 
@@ -387,19 +416,107 @@ def main() -> None:
     # Stop cleanly before GitHub's 6-hour job limit; tomorrow's run picks up the rest
     # (never-scraped and oldest first).
     deadline = time.monotonic() + args.max_minutes * 60
+    counts = {"done": 0, "blocked": 0, "error": 0, "crashed": 0}
+    block_streak = crash_streak = cooldowns = 0
+    blocked_codes: List[str] = []
+    stop_reason = ""
     for idx, item in enumerate(targets, start=1):
         if time.monotonic() >= deadline:
-            print(f"Time budget of {args.max_minutes} min reached; {len(targets) - idx + 1} SKU(s) left for the next run.")
+            stop_reason = f"time budget of {args.max_minutes:.0f} min reached"
+            print(f"Time budget reached; {len(targets) - idx + 1} SKU(s) left for the next run.")
             break
         if idx > 1:
-            time.sleep(random.uniform(1.5, 3.0))
+            time.sleep(random.uniform(*PACE_SECONDS))
         code = item["sku_code"]
         print(f"[{idx}/{len(targets)}] Processing {code}...")
-        res = _process_sku(code, item.get("product_url"), client, dry_run=False)
+        try:
+            res = _process_sku(code, item.get("product_url"), client, dry_run=False)
+        except Exception as exc:  # noqa: BLE001 - one bad SKU must not end the whole run
+            counts["crashed"] += 1
+            crash_streak += 1
+            print(f"  -> crashed: {type(exc).__name__}: {exc}")
+            if crash_streak >= CRASH_STREAK_LIMIT:
+                stop_reason = f"{crash_streak} unexpected errors in a row"
+                break
+            continue
+        crash_streak = 0
         print(
             f"  -> status={res['scrape_status']} price={res['price']} "
             f"stock={res['stock_status']} url={res['product_url']}"
         )
+
+        if res["scrape_status"] == "done":
+            counts["done"] += 1
+            block_streak = 0
+            continue
+        if not _is_blocked(res):
+            counts["error"] += 1
+            continue
+
+        counts["blocked"] += 1
+        blocked_codes.append(code)
+        block_streak += 1
+        if block_streak < BLOCK_STREAK_LIMIT:
+            continue
+        if cooldowns >= MAX_COOLDOWNS:
+            stop_reason = f"still blocked after {cooldowns} pause(s)"
+            print(f"Blocked by the site; stopping so the workflow can retry on a new server.")
+            break
+        cooldowns += 1
+        block_streak = 0
+        print(f"{BLOCK_STREAK_LIMIT} SKUs blocked in a row; pausing {BLOCK_COOLDOWN_MINUTES} min "
+              f"(pause {cooldowns}/{MAX_COOLDOWNS}).")
+        time.sleep(BLOCK_COOLDOWN_MINUTES * 60)
+
+    tried = sum(counts.values())
+    low_success = tried >= MIN_TRIED_FOR_RATE and counts["done"] / tried < MIN_SUCCESS_RATE
+    blocked = stop_reason.startswith("still blocked") or (low_success and counts["blocked"] > counts["error"])
+    crashed = stop_reason.endswith("in a row") and not blocked
+
+    summary = (
+        f"Scrape summary: {tried} of {len(targets)} SKU(s) tried - {counts['done']} done, "
+        f"{counts['blocked']} blocked by the site, {counts['error']} other errors, "
+        f"{counts['crashed']} crashed. Pauses used: {cooldowns}."
+        + (f" Stopped: {stop_reason}." if stop_reason else "")
+    )
+    print(summary)
+    _write_github_summary(summary, blocked)
+
+    if blocked:
+        if args.mode == "queued":
+            # Put blocked requests back in the queue so the retry run scrapes them.
+            _requeue(client, blocked_codes)
+        _set_github_output("blocked", "true")
+        sys.exit(EXIT_BLOCKED)
+    if crashed:
+        sys.exit(1)
+
+
+def _requeue(client: Any, codes: List[str]) -> None:
+    for i in range(0, len(codes), LOOKUP_CHUNK):
+        try:
+            client.table("sku_market_data").update({"scrape_status": "queued"}).in_(
+                "sku_code", codes[i : i + LOOKUP_CHUNK]
+            ).execute()
+        except Exception as exc:  # noqa: BLE001
+            print(f"(could not re-queue blocked SKUs: {exc})")
+
+
+def _write_github_summary(summary: str, blocked: bool) -> None:
+    path = os.environ.get("GITHUB_STEP_SUMMARY")
+    if not path:
+        return
+    with open(path, "a", encoding="utf-8") as fh:
+        fh.write(f"### Scrape SKUs\n\n{summary}\n")
+        if blocked:
+            fh.write("\n**Tanishq blocked this server.** A retry on a new server is started if attempts remain.\n")
+
+
+def _set_github_output(name: str, value: str) -> None:
+    path = os.environ.get("GITHUB_OUTPUT")
+    if path:
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write(f"{name}={value}\n")
 
 
 if __name__ == "__main__":

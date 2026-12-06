@@ -20,6 +20,18 @@ on:
         required: false
         default: true
         type: boolean
+      attempt:
+        description: 'Retry number (set automatically when a run is blocked and restarts on a new server)'
+        required: false
+        default: '1'
+        type: string
+
+permissions:
+  contents: read
+  actions: write # lets a blocked run start a retry of itself
+
+env:
+  MAX_ATTEMPTS: 3
 
 concurrency:
   group: scrape-skus
@@ -59,6 +71,7 @@ jobs:
         run: playwright install-deps chromium
 
       - name: Run Supabase sync worker
+        id: sync
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
@@ -68,4 +81,21 @@ jobs:
           else
             python sync_supabase.py --mode=${{ inputs.mode }}
           fi
+
+      # Tanishq's firewall sometimes blocks one GitHub server; a new run gets a different one.
+      - name: Retry on a new server if blocked
+        if: failure() && steps.sync.outputs.blocked == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ATTEMPT: ${{ inputs.attempt || '1' }}
+          MODE: ${{ inputs.mode || 'daily' }}
+        run: |
+          if [ "$ATTEMPT" -ge "$MAX_ATTEMPTS" ]; then
+            echo "Blocked on attempt $ATTEMPT of $MAX_ATTEMPTS; not retrying. Tomorrow's run picks up the rest."
+            exit 0
+          fi
+          NEXT=$((ATTEMPT + 1))
+          echo "Blocked; starting attempt $NEXT of $MAX_ATTEMPTS on a new server."
+          gh workflow run scrape_skus.yml --repo "$GITHUB_REPOSITORY" --ref main \
+            -f mode="$MODE" -f use_browser=true -f attempt="$NEXT"
 
