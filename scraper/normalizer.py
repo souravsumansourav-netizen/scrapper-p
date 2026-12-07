@@ -112,8 +112,8 @@ def normalize_price(raw: Any) -> Optional[float]:
     if not text:
         return None
 
-    # Remove commas/spaces between digits, e.g. "1,23,456.78" -> "123456.78"
-    cleaned = text.replace(",", "")
+    # Remove commas/spaces between digits, e.g. "1,23,456.78" -> "123456.78", "₹78 005" -> "78005"
+    cleaned = re.sub(r"(?<=\d)[,\s\u00a0\u2009\u202f]+(?=\d)", "", text)
     match = re.search(r"(\d+(?:\.\d+)?)", cleaned)
     if not match:
         return None
