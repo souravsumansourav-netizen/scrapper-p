@@ -12,13 +12,26 @@ on:
         required: false
         default: '1'
         type: string
+      start:
+        description: 'Listing offset to resume from (set automatically on retry)'
+        required: false
+        default: '0'
+        type: string
+      chain_started:
+        description: 'When the first attempt of this refresh began (set automatically on retry)'
+        required: false
+        default: ''
+        type: string
 
 permissions:
   contents: read
   actions: write # lets a blocked run start a retry of itself
 
 env:
-  MAX_ATTEMPTS: 3
+  MAX_ATTEMPTS: 8
+  # Tanishq blocks GitHub servers after a burst of requests, so go slower than from a laptop.
+  FEED_PACE_MIN: 8
+  FEED_PACE_MAX: 14
 
 concurrency:
   group: tanishq-feed
@@ -27,7 +40,7 @@ concurrency:
 jobs:
   feed:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 90
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -48,19 +61,26 @@ jobs:
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
-        run: python -m feed.run_feed
+          START: ${{ inputs.start || '0' }}
+          CHAIN_STARTED: ${{ inputs.chain_started || '' }}
+        run: python -m feed.run_feed --start "$START" --chain-started "$CHAIN_STARTED"
 
-      # Tanishq's firewall sometimes blocks one GitHub server; a new run gets a different one.
+      # Tanishq's firewall blocks a GitHub server after a while; a new run gets a different one
+      # and carries on from the page where this one was blocked.
       - name: Retry on a new server if blocked
         if: failure() && steps.feed.outputs.blocked == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
           ATTEMPT: ${{ inputs.attempt || '1' }}
+          NEXT_START: ${{ steps.feed.outputs.next_start }}
+          CHAIN_STARTED: ${{ steps.feed.outputs.chain_started }}
         run: |
           if [ "$ATTEMPT" -ge "$MAX_ATTEMPTS" ]; then
-            echo "Blocked on attempt $ATTEMPT of $MAX_ATTEMPTS; not retrying. The next 12-hour refresh tries again."
+            echo "Blocked on attempt $ATTEMPT of $MAX_ATTEMPTS; not retrying. The next 12-hour refresh starts over."
             exit 0
           fi
           NEXT=$((ATTEMPT + 1))
-          echo "Blocked; starting attempt $NEXT of $MAX_ATTEMPTS on a new server."
-          gh workflow run tanishq_feed.yml --repo "$GITHUB_REPOSITORY" --ref main -f attempt="$NEXT"
+          echo "Blocked; waiting 5 min, then attempt $NEXT of $MAX_ATTEMPTS resumes at offset $NEXT_START on a new server."
+          sleep 300
+          gh workflow run tanishq_feed.yml --repo "$GITHUB_REPOSITORY" --ref main \
+            -f attempt="$NEXT" -f start="$NEXT_START" -f chain_started="$CHAIN_STARTED"

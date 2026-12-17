@@ -17,7 +17,10 @@ GRID_URL = "https://www.tanishq.co.in/on/demandware.store/Sites-Tanishq-Site/en_
 ALL_JEWELLERY_CGID = "tq-all-jewellery"
 PAGE_SIZE = 200
 MAX_PAGES = 300  # safety stop (60k products; the catalogue is ~42.5k incl. out of stock)
-PACE_SECONDS = (3.0, 6.0)
+import os as _os
+
+# Seconds between pages. GitHub servers get blocked sooner, so the workflow sets a slower pace.
+PACE_SECONDS = (float(_os.environ.get("FEED_PACE_MIN", 3)), float(_os.environ.get("FEED_PACE_MAX", 6)))
 RETRY_WAITS = (20, 60, 180)  # seconds to wait before each retry of a failed page
 HEADERS = {
     "Accept": "text/html,*/*;q=0.8",
@@ -109,22 +112,22 @@ def _get_page(start: int, cgid: str) -> Tuple[str, int]:
 
 
 def fetch_catalog(
-    cgid: str = ALL_JEWELLERY_CGID, max_pages: int = MAX_PAGES
-) -> Tuple[Dict[str, Dict[str, Any]], int, Optional[str]]:
-    """Every product in the category, keyed by SKU.
+    cgid: str = ALL_JEWELLERY_CGID, max_pages: int = MAX_PAGES, start_offset: int = 0
+) -> Tuple[Dict[str, Dict[str, Any]], int, Optional[str], int]:
+    """Every product in the category from `start_offset` on, keyed by SKU.
 
-    Returns (products, pages_read, error). On a block part-way through, returns what was
-    read so far with the error, so the caller can save it without treating it as complete.
+    Returns (products, pages_read, error, next_start). On a block part-way through, returns
+    what was read so far with the error and the offset to resume from.
     """
     products: Dict[str, Dict[str, Any]] = {}
-    start = 0
+    start = start_offset
     for page in range(1, max_pages + 1):
         if page > 1:
             time.sleep(random.uniform(*PACE_SECONDS))
         try:
             page_html, _ = _get_page(start, cgid)
         except ListingBlocked as exc:
-            return products, page - 1, str(exc)
+            return products, page - 1, str(exc), start
         tiles = parse_tiles(page_html)
         new = 0
         for p in tiles:
@@ -133,6 +136,6 @@ def fetch_catalog(
                 new += 1
         print(f"page {page} start={start}: {len(tiles)} tiles, {new} new, {len(products)} total", flush=True)
         if not tiles:
-            return products, page, None
+            return products, page, None, start
         start += PAGE_SIZE
-    return products, max_pages, f"stopped at the {max_pages}-page limit; catalogue may be incomplete"
+    return products, max_pages, f"stopped at the {max_pages}-page limit; catalogue may be incomplete", start

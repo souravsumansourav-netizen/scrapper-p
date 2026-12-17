@@ -60,6 +60,14 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _ts(value: Optional[str]) -> datetime:
+    """Parse a Supabase or Python ISO timestamp (Python 3.9 is fussy about fractions)."""
+    if not value:
+        return datetime.min.replace(tzinfo=timezone.utc)
+    m = re.match(r"(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2})", value)
+    return datetime.fromisoformat(f"{m.group(1)}T{m.group(2)}+00:00") if m else datetime.min.replace(tzinfo=timezone.utc)
+
+
 def _client() -> Any:
     from supabase import create_client
 
@@ -75,7 +83,7 @@ def _fetch_existing(client: Any) -> Dict[str, Dict[str, Any]]:
     for start in range(0, 10_000_000, PAGE):
         rows = (
             client.table("tanishq_feed_products")
-            .select("sku_code, price, stock_status, first_seen_at, stock_changed_at, last_in_stock_at")
+            .select("sku_code, price, stock_status, first_seen_at, last_seen_at, stock_changed_at, last_in_stock_at")
             .order("sku_code")
             .range(start, start + PAGE - 1)
             .execute()
@@ -102,8 +110,14 @@ def build_changes(
     run_id: Optional[int],
     now: str,
     complete: bool,
+    chain_started: Optional[str] = None,
 ) -> tuple:
-    """Rows to upsert, events to insert, and counts."""
+    """Rows to upsert, events to insert, products to mark delisted, and counts.
+
+    A refresh can take several attempts (each resumes where the last was blocked). Once
+    the last attempt finishes, products not seen since the first attempt began are delisted.
+    """
+    chain_start = _ts(chain_started or now)
     rows, events, delisted = [], [], []
     counts = collections.Counter()
 
@@ -149,7 +163,8 @@ def build_changes(
 
     if complete:
         for sku, old in existing.items():
-            if sku not in seen and old.get("stock_status") != "delisted":
+            if (sku not in seen and old.get("stock_status") != "delisted"
+                    and _ts(old.get("last_seen_at")) < chain_start):
                 counts["delisted"] += 1
                 delisted.append(sku)
                 event(sku, "delisted", old, "delisted", old.get("price"))
@@ -160,14 +175,19 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Refresh the Tanishq live feed.")
     parser.add_argument("--dry-run", action="store_true", help="Read the site and print a summary; write nothing.")
     parser.add_argument("--max-pages", type=int, default=300)
+    parser.add_argument("--start", type=int, default=0, help="Listing offset to resume from (set by the retry).")
+    parser.add_argument("--chain-started", default="", help="When the first attempt of this refresh began.")
     args = parser.parse_args()
+    chain_started = args.chain_started or _now()
 
     client = None if args.dry_run else _client()
     run_id = None
     if client is not None:
         run_id = client.table("tanishq_feed_runs").insert({"status": "running"}).execute().data[0]["id"]
 
-    raw, pages, error = fetch_catalog(max_pages=args.max_pages)
+    if args.start:
+        print(f"Resuming at listing offset {args.start} (refresh began {chain_started}).")
+    raw, pages, error, next_start = fetch_catalog(max_pages=args.max_pages, start_offset=args.start)
     seen: Dict[str, Dict[str, Any]] = {}
     skipped = collections.Counter()
     for sku, p in raw.items():
@@ -194,11 +214,14 @@ def main() -> None:
     now = _now()
     existing = _fetch_existing(client)
     listed_before = sum(1 for r in existing.values() if r.get("stock_status") != "delisted")
-    complete = error is None and len(seen) >= COMPLETE_SHARE * listed_before
+    seen_in_chain = len(seen) + sum(
+        1 for sku, r in existing.items() if sku not in seen and _ts(r.get("last_seen_at")) >= _ts(chain_started)
+    )
+    complete = error is None and seen_in_chain >= COMPLETE_SHARE * listed_before
     if error is None and not complete:
-        print(f"Only {len(seen)} products vs {listed_before} last time; not marking missing ones delisted.")
+        print(f"Only {seen_in_chain} products vs {listed_before} last time; not marking missing ones delisted.")
 
-    rows, events, delisted, counts = build_changes(seen, existing, run_id, now, complete)
+    rows, events, delisted, counts = build_changes(seen, existing, run_id, now, complete, chain_started)
     _write(client, "tanishq_feed_products", rows, upsert=True)
     for i in range(0, len(delisted), 200):
         client.table("tanishq_feed_products").update({
@@ -229,7 +252,7 @@ def main() -> None:
         out = os.environ.get("GITHUB_OUTPUT")
         if out:
             with open(out, "a", encoding="utf-8") as fh:
-                fh.write("blocked=true\n")
+                fh.write(f"blocked=true\nnext_start={next_start}\nchain_started={chain_started}\n")
         sys.exit(EXIT_BLOCKED)
 
 
