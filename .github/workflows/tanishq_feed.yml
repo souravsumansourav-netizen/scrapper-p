@@ -1,0 +1,66 @@
+name: Tanishq Feed
+
+# Reads every jewellery product on tanishq.co.in (Tanishq + Mia) from the category
+# listings (~70 requests) and refreshes the live feed in Supabase.
+# Started every 12 hours (12:00 PM and 12:00 AM IST) by the Supabase pg_cron job in
+# Creative Portal migration 0026; can also be run by hand from the Actions tab.
+on:
+  workflow_dispatch:
+    inputs:
+      attempt:
+        description: 'Retry number (set automatically when a run is blocked and restarts on a new server)'
+        required: false
+        default: '1'
+        type: string
+
+permissions:
+  contents: read
+  actions: write # lets a blocked run start a retry of itself
+
+env:
+  MAX_ATTEMPTS: 3
+
+concurrency:
+  group: tanishq-feed
+  cancel-in-progress: false
+
+jobs:
+  feed:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install curl_cffi supabase
+
+      - name: Refresh feed
+        id: feed
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+        run: python -m feed.run_feed
+
+      # Tanishq's firewall sometimes blocks one GitHub server; a new run gets a different one.
+      - name: Retry on a new server if blocked
+        if: failure() && steps.feed.outputs.blocked == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ATTEMPT: ${{ inputs.attempt || '1' }}
+        run: |
+          if [ "$ATTEMPT" -ge "$MAX_ATTEMPTS" ]; then
+            echo "Blocked on attempt $ATTEMPT of $MAX_ATTEMPTS; not retrying. The next 12-hour refresh tries again."
+            exit 0
+          fi
+          NEXT=$((ATTEMPT + 1))
+          echo "Blocked; starting attempt $NEXT of $MAX_ATTEMPTS on a new server."
+          gh workflow run tanishq_feed.yml --repo "$GITHUB_REPOSITORY" --ref main -f attempt="$NEXT"

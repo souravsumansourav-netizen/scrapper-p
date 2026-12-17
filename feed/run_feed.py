@@ -1,0 +1,237 @@
+"""Refresh the Tanishq live feed in Supabase.
+
+    python -m feed.run_feed            # read tanishq.co.in and save to Supabase
+    python -m feed.run_feed --dry-run  # read and print a summary, write nothing
+
+Every product listed under All Jewellery (Tanishq and Mia) is saved to
+tanishq_feed_products with its price and stock. Changes since the last refresh are
+written to tanishq_feed_events: new products, out of stock, back in stock, big price
+changes, and products no longer listed. Coins, gift cards and other non-jewellery
+items are skipped.
+
+Exit codes: 0 ok, 2 blocked by the site (the workflow then retries on a new server).
+"""
+import argparse
+import collections
+import json
+import os
+import re
+import sys
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Optional
+
+from feed.tanishq_listing import fetch_catalog
+
+EXIT_BLOCKED = 2
+PAGE = 1000
+WRITE_CHUNK = 500
+# A refresh must list at least this share of the products the last full refresh listed
+# before missing products are marked delisted (protects against a half-finished read).
+COMPLETE_SHARE = 0.9
+# Gold prices move daily, so only log price changes at least this big.
+PRICE_CHANGE_SHARE = 0.05
+
+# Checked against category and jewellery type (broad) and the product name (narrow:
+# "Bar Pendant" is jewellery, "Gold Bar" in the category is not).
+NON_JEWELLERY_CATEGORY = re.compile(
+    r"\b(coins?|gift\s*cards?|e-?gift|vouchers?|bars?|bullion|biscuits?|accessor(y|ies)|"
+    r"jewell?ery\s*(box|cleaner|care)|cleaning|polish(ing)?\s*cloth|utensils?|idols?|frames?)\b",
+    re.IGNORECASE,
+)
+NON_JEWELLERY_NAME = re.compile(r"\b(gift\s*cards?|e-?gift|vouchers?)\b", re.IGNORECASE)
+NON_JEWELLERY_SKU_PREFIXES = ("600", "800", "EGC", "AMOUNTGC")
+
+
+def is_jewellery(p: Dict[str, Any]) -> bool:
+    sku = p["sku_code"]
+    if sku.startswith(NON_JEWELLERY_SKU_PREFIXES):
+        return False
+    cat = " ".join(str(p.get(k) or "") for k in ("category", "jewellery_type"))
+    return not (NON_JEWELLERY_CATEGORY.search(cat) or NON_JEWELLERY_NAME.search(p.get("name") or ""))
+
+
+def brand_label(raw: Optional[str]) -> Optional[str]:
+    if not raw:
+        return None
+    return "Mia" if "mia" in raw.lower() else ("Tanishq" if "tanishq" in raw.lower() else raw)
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _client() -> Any:
+    from supabase import create_client
+
+    url = os.environ.get("SUPABASE_URL")
+    key = os.environ.get("SUPABASE_SERVICE_ROLE_KEY")
+    if not url or not key:
+        raise RuntimeError("SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY must be set.")
+    return create_client(url, key)
+
+
+def _fetch_existing(client: Any) -> Dict[str, Dict[str, Any]]:
+    out: Dict[str, Dict[str, Any]] = {}
+    for start in range(0, 10_000_000, PAGE):
+        rows = (
+            client.table("tanishq_feed_products")
+            .select("sku_code, price, stock_status, first_seen_at, stock_changed_at, last_in_stock_at")
+            .order("sku_code")
+            .range(start, start + PAGE - 1)
+            .execute()
+            .data
+            or []
+        )
+        for r in rows:
+            out[r["sku_code"]] = r
+        if len(rows) < PAGE:
+            return out
+    return out
+
+
+def _write(client: Any, table: str, rows: List[Dict[str, Any]], upsert: bool) -> None:
+    for i in range(0, len(rows), WRITE_CHUNK):
+        chunk = rows[i : i + WRITE_CHUNK]
+        q = client.table(table)
+        (q.upsert(chunk, on_conflict="sku_code") if upsert else q.insert(chunk)).execute()
+
+
+def build_changes(
+    seen: Dict[str, Dict[str, Any]],
+    existing: Dict[str, Dict[str, Any]],
+    run_id: Optional[int],
+    now: str,
+    complete: bool,
+) -> tuple:
+    """Rows to upsert, events to insert, and counts."""
+    rows, events, delisted = [], [], []
+    counts = collections.Counter()
+
+    def event(sku: str, kind: str, old: Optional[Dict[str, Any]], new_status: str, new_price: Any) -> None:
+        events.append({
+            "run_id": run_id, "sku_code": sku, "event": kind, "at": now,
+            "old_status": old.get("stock_status") if old else None, "new_status": new_status,
+            "old_price": old.get("price") if old else None, "new_price": new_price,
+        })
+
+    for sku, p in seen.items():
+        old = existing.get(sku)
+        status = p["stock_status"]
+        # Every row carries the same columns: bulk upserts take the column list from the first row.
+        row = {
+            **p, "last_seen_at": now, "last_run_id": run_id, "updated_at": now,
+            "first_seen_at": (old or {}).get("first_seen_at") or now,
+            "stock_changed_at": (old or {}).get("stock_changed_at") or now,
+            "last_in_stock_at": now if status == "in_stock" else (old or {}).get("last_in_stock_at"),
+        }
+        counts[status] += 1
+        if old is None:
+            row.update(first_seen_at=now, stock_changed_at=now)
+            counts["new"] += 1
+            event(sku, "new", None, status, p["price"])
+        else:
+            old_status = old.get("stock_status")
+            if old_status != status:
+                row["stock_changed_at"] = now
+                if old_status == "delisted":
+                    kind = "relisted"
+                elif status == "out_of_stock":
+                    kind = "out_of_stock"
+                else:
+                    kind = "back_in_stock"
+                counts[f"ev_{kind}"] += 1
+                event(sku, kind, old, status, p["price"])
+            old_price = old.get("price")
+            if old_price and p["price"] and abs(float(p["price"]) - float(old_price)) / float(old_price) >= PRICE_CHANGE_SHARE:
+                counts["price_change"] += 1
+                event(sku, "price_change", old, status, p["price"])
+        rows.append(row)
+
+    if complete:
+        for sku, old in existing.items():
+            if sku not in seen and old.get("stock_status") != "delisted":
+                counts["delisted"] += 1
+                delisted.append(sku)
+                event(sku, "delisted", old, "delisted", old.get("price"))
+    return rows, events, delisted, counts
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Refresh the Tanishq live feed.")
+    parser.add_argument("--dry-run", action="store_true", help="Read the site and print a summary; write nothing.")
+    parser.add_argument("--max-pages", type=int, default=300)
+    args = parser.parse_args()
+
+    client = None if args.dry_run else _client()
+    run_id = None
+    if client is not None:
+        run_id = client.table("tanishq_feed_runs").insert({"status": "running"}).execute().data[0]["id"]
+
+    raw, pages, error = fetch_catalog(max_pages=args.max_pages)
+    seen: Dict[str, Dict[str, Any]] = {}
+    skipped = collections.Counter()
+    for sku, p in raw.items():
+        if not is_jewellery(p):
+            skipped[p.get("category") or "?"] += 1
+            continue
+        p["brand"] = brand_label(p.get("brand"))
+        if p["stock_status"] not in ("in_stock", "out_of_stock"):
+            skipped[f"stock={p['stock_status']}"] += 1
+            continue
+        seen[sku] = p
+
+    by_status = collections.Counter(p["stock_status"] for p in seen.values())
+    by_brand = collections.Counter(p.get("brand") for p in seen.values())
+    print(f"Read {len(raw)} products in {pages} page(s); kept {len(seen)} jewellery "
+          f"({dict(by_status)}), brands {dict(by_brand)}; skipped {sum(skipped.values())} {dict(skipped)}")
+    if error:
+        print(f"Stopped early: {error}")
+
+    if args.dry_run:
+        print(json.dumps(collections.Counter(p.get("category") for p in seen.values()).most_common(), indent=1))
+        sys.exit(EXIT_BLOCKED if error and not seen else 0)
+
+    now = _now()
+    existing = _fetch_existing(client)
+    listed_before = sum(1 for r in existing.values() if r.get("stock_status") != "delisted")
+    complete = error is None and len(seen) >= COMPLETE_SHARE * listed_before
+    if error is None and not complete:
+        print(f"Only {len(seen)} products vs {listed_before} last time; not marking missing ones delisted.")
+
+    rows, events, delisted, counts = build_changes(seen, existing, run_id, now, complete)
+    _write(client, "tanishq_feed_products", rows, upsert=True)
+    for i in range(0, len(delisted), 200):
+        client.table("tanishq_feed_products").update({
+            "stock_status": "delisted", "stock_changed_at": now, "last_run_id": run_id, "updated_at": now,
+        }).in_("sku_code", delisted[i : i + 200]).execute()
+    _write(client, "tanishq_feed_events", events, upsert=False)
+
+    status = "ok" if complete else ("failed" if not seen else "partial")
+    client.table("tanishq_feed_runs").update({
+        "finished_at": _now(), "status": status, "pages": pages, "products_seen": len(seen),
+        "in_stock": counts["in_stock"], "out_of_stock": counts["out_of_stock"],
+        "new_products": counts["new"], "went_out_of_stock": counts["ev_out_of_stock"],
+        "back_in_stock": counts["ev_back_in_stock"], "price_changes": counts["price_change"],
+        "delisted": counts["delisted"], "error": error,
+    }).eq("id", run_id).execute()
+
+    summary = (f"Feed refresh {status}: {len(seen)} products ({counts['in_stock']} in stock, "
+               f"{counts['out_of_stock']} out of stock); {counts['new']} new, "
+               f"{counts['ev_out_of_stock']} went out of stock, "
+               f"{counts['ev_back_in_stock']} back in stock, {counts['ev_relisted']} relisted, {counts['price_change']} price changes, "
+               f"{counts['delisted']} delisted.")
+    print(summary)
+    path = os.environ.get("GITHUB_STEP_SUMMARY")
+    if path:
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write(f"### Tanishq feed\n\n{summary}\n" + (f"\nStopped early: {error}\n" if error else ""))
+    if error:
+        out = os.environ.get("GITHUB_OUTPUT")
+        if out:
+            with open(out, "a", encoding="utf-8") as fh:
+                fh.write("blocked=true\n")
+        sys.exit(EXIT_BLOCKED)
+
+
+if __name__ == "__main__":
+    main()
