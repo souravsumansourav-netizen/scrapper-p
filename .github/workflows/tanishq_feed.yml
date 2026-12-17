@@ -1,12 +1,21 @@
 name: Tanishq Feed
 
-# Reads every jewellery product on tanishq.co.in (Tanishq + Mia) from the category
-# listings (~70 requests) and refreshes the live feed in Supabase.
-# Started every 12 hours (12:00 PM and 12:00 AM IST) by the Supabase pg_cron job in
-# Creative Portal migration 0026; can also be run by hand from the Actions tab.
+# Refreshes the Tanishq live feed in Supabase from the tanishq.co.in category listings.
+#   instock: only the in-stock section (~25 requests); 12:00 PM and 12:00 AM IST
+#   full:    the whole ~42.5k catalogue (~213 requests); once a day at 3:00 AM IST
+# Started by the Supabase pg_cron jobs in Creative Portal migrations 0026/0027; can also
+# be run by hand from the Actions tab.
 on:
   workflow_dispatch:
     inputs:
+      mode:
+        description: 'instock (every 12 h) or full (daily)'
+        required: false
+        default: 'instock'
+        type: choice
+        options:
+          - instock
+          - full
       attempt:
         description: 'Retry number (set automatically when a run is blocked and restarts on a new server)'
         required: false
@@ -34,7 +43,8 @@ env:
   FEED_PACE_MAX: 14
 
 concurrency:
-  group: tanishq-feed
+  # One queue per mode, so a long full read never holds up the 12-hour in-stock refresh.
+  group: tanishq-feed-${{ inputs.mode || 'instock' }}
   cancel-in-progress: false
 
 jobs:
@@ -63,7 +73,8 @@ jobs:
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
           START: ${{ inputs.start || '0' }}
           CHAIN_STARTED: ${{ inputs.chain_started || '' }}
-        run: python -m feed.run_feed --start "$START" --chain-started "$CHAIN_STARTED"
+          MODE: ${{ inputs.mode || 'instock' }}
+        run: python -m feed.run_feed --mode "$MODE" --start "$START" --chain-started "$CHAIN_STARTED"
 
       # Tanishq's firewall blocks a GitHub server after a while; a new run gets a different one
       # and carries on from the page where this one was blocked.
@@ -72,6 +83,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           ATTEMPT: ${{ inputs.attempt || '1' }}
+          MODE: ${{ inputs.mode || 'instock' }}
           NEXT_START: ${{ steps.feed.outputs.next_start }}
           CHAIN_STARTED: ${{ steps.feed.outputs.chain_started }}
         run: |
@@ -83,4 +95,4 @@ jobs:
           echo "Blocked; waiting 5 min, then attempt $NEXT of $MAX_ATTEMPTS resumes at offset $NEXT_START on a new server."
           sleep 300
           gh workflow run tanishq_feed.yml --repo "$GITHUB_REPOSITORY" --ref main \
-            -f attempt="$NEXT" -f start="$NEXT_START" -f chain_started="$CHAIN_STARTED"
+            -f mode="$MODE" -f attempt="$NEXT" -f start="$NEXT_START" -f chain_started="$CHAIN_STARTED"

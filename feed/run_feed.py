@@ -111,14 +111,19 @@ def build_changes(
     now: str,
     complete: bool,
     chain_started: Optional[str] = None,
+    mode: str = "full",
 ) -> tuple:
     """Rows to upsert, events to insert, products to mark delisted, and counts.
 
     A refresh can take several attempts (each resumes where the last was blocked). Once
-    the last attempt finishes, products not seen since the first attempt began are delisted.
+    the last attempt finishes, products not seen since the first attempt began are:
+      - full mode: delisted (the whole catalogue was read and they were not in it)
+      - in-stock mode: marked out of stock if they were in stock (the whole in-stock
+        section was read and they were not in it)
+    Returns (rows, events, delisted, went_out, counts).
     """
     chain_start = _ts(chain_started or now)
-    rows, events, delisted = [], [], []
+    rows, events, delisted, went_out = [], [], [], []
     counts = collections.Counter()
 
     def event(sku: str, kind: str, old: Optional[Dict[str, Any]], new_status: str, new_price: Any) -> None:
@@ -163,17 +168,24 @@ def build_changes(
 
     if complete:
         for sku, old in existing.items():
-            if (sku not in seen and old.get("stock_status") != "delisted"
-                    and _ts(old.get("last_seen_at")) < chain_start):
+            if sku in seen or _ts(old.get("last_seen_at")) >= chain_start:
+                continue
+            if mode == "full" and old.get("stock_status") != "delisted":
                 counts["delisted"] += 1
                 delisted.append(sku)
                 event(sku, "delisted", old, "delisted", old.get("price"))
-    return rows, events, delisted, counts
+            elif mode == "instock" and old.get("stock_status") == "in_stock":
+                counts["ev_out_of_stock"] += 1
+                went_out.append(sku)
+                event(sku, "out_of_stock", old, "out_of_stock", old.get("price"))
+    return rows, events, delisted, went_out, counts
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Refresh the Tanishq live feed.")
     parser.add_argument("--dry-run", action="store_true", help="Read the site and print a summary; write nothing.")
+    parser.add_argument("--mode", choices=["instock", "full"], default="instock",
+                        help="instock: only the in-stock section (~25 pages, every 12 h); full: whole catalogue (daily).")
     parser.add_argument("--max-pages", type=int, default=300)
     parser.add_argument("--start", type=int, default=0, help="Listing offset to resume from (set by the retry).")
     parser.add_argument("--chain-started", default="", help="When the first attempt of this refresh began.")
@@ -183,11 +195,16 @@ def main() -> None:
     client = None if args.dry_run else _client()
     run_id = None
     if client is not None:
-        run_id = client.table("tanishq_feed_runs").insert({"status": "running"}).execute().data[0]["id"]
+        try:
+            run_id = client.table("tanishq_feed_runs").insert({"status": "running", "mode": args.mode}).execute().data[0]["id"]
+        except Exception:  # noqa: BLE001 - `mode` column arrives with migration 0027
+            run_id = client.table("tanishq_feed_runs").insert({"status": "running"}).execute().data[0]["id"]
 
     if args.start:
         print(f"Resuming at listing offset {args.start} (refresh began {chain_started}).")
-    raw, pages, error, next_start = fetch_catalog(max_pages=args.max_pages, start_offset=args.start)
+    raw, pages, error, next_start = fetch_catalog(
+        max_pages=args.max_pages, start_offset=args.start, in_stock_only=args.mode == "instock"
+    )
     seen: Dict[str, Dict[str, Any]] = {}
     skipped = collections.Counter()
     for sku, p in raw.items():
@@ -217,16 +234,26 @@ def main() -> None:
     seen_in_chain = len(seen) + sum(
         1 for sku, r in existing.items() if sku not in seen and _ts(r.get("last_seen_at")) >= _ts(chain_started)
     )
-    complete = error is None and seen_in_chain >= COMPLETE_SHARE * listed_before
+    if args.mode == "instock":
+        # Reaching the end of the in-stock section is what makes this read complete.
+        complete = error is None
+    else:
+        complete = error is None and seen_in_chain >= COMPLETE_SHARE * listed_before
     if error is None and not complete:
         print(f"Only {seen_in_chain} products vs {listed_before} last time; not marking missing ones delisted.")
 
-    rows, events, delisted, counts = build_changes(seen, existing, run_id, now, complete, chain_started)
+    rows, events, delisted, went_out, counts = build_changes(
+        seen, existing, run_id, now, complete, chain_started, args.mode
+    )
     _write(client, "tanishq_feed_products", rows, upsert=True)
     for i in range(0, len(delisted), 200):
         client.table("tanishq_feed_products").update({
             "stock_status": "delisted", "stock_changed_at": now, "last_run_id": run_id, "updated_at": now,
         }).in_("sku_code", delisted[i : i + 200]).execute()
+    for i in range(0, len(went_out), 200):
+        client.table("tanishq_feed_products").update({
+            "stock_status": "out_of_stock", "stock_changed_at": now, "last_run_id": run_id, "updated_at": now,
+        }).in_("sku_code", went_out[i : i + 200]).execute()
     _write(client, "tanishq_feed_events", events, upsert=False)
 
     status = "ok" if complete else ("failed" if not seen else "partial")
@@ -238,7 +265,7 @@ def main() -> None:
         "delisted": counts["delisted"], "error": error,
     }).eq("id", run_id).execute()
 
-    summary = (f"Feed refresh {status}: {len(seen)} products ({counts['in_stock']} in stock, "
+    summary = (f"Feed refresh ({args.mode}) {status}: {len(seen)} products ({counts['in_stock']} in stock, "
                f"{counts['out_of_stock']} out of stock); {counts['new']} new, "
                f"{counts['ev_out_of_stock']} went out of stock, "
                f"{counts['ev_back_in_stock']} back in stock, {counts['ev_relisted']} relisted, {counts['price_change']} price changes, "

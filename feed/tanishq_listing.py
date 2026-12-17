@@ -111,14 +111,26 @@ def _get_page(start: int, cgid: str) -> Tuple[str, int]:
     raise ListingBlocked(f"page start={start} failed after retries: {last_error}")
 
 
+# Tanishq lists in-stock products first (~4.7k of ~42.5k, in the first ~24 pages). In
+# in-stock mode we stop once this many pages in a row have no in-stock product.
+IN_STOCK_END_PAGES = 3
+
+
 def fetch_catalog(
-    cgid: str = ALL_JEWELLERY_CGID, max_pages: int = MAX_PAGES, start_offset: int = 0
+    cgid: str = ALL_JEWELLERY_CGID,
+    max_pages: int = MAX_PAGES,
+    start_offset: int = 0,
+    in_stock_only: bool = False,
 ) -> Tuple[Dict[str, Dict[str, Any]], int, Optional[str], int]:
-    """Every product in the category from `start_offset` on, keyed by SKU.
+    """Products in the category from `start_offset` on, keyed by SKU.
+
+    in_stock_only: stop after IN_STOCK_END_PAGES pages in a row with no in-stock product,
+    i.e. once the in-stock section of the listing is over (~25 requests instead of ~213).
 
     Returns (products, pages_read, error, next_start). On a block part-way through, returns
     what was read so far with the error and the offset to resume from.
     """
+    pages_without_stock = 0
     products: Dict[str, Dict[str, Any]] = {}
     start = start_offset
     for page in range(1, max_pages + 1):
@@ -138,4 +150,9 @@ def fetch_catalog(
         if not tiles:
             return products, page, None, start
         start += PAGE_SIZE
+        if in_stock_only:
+            pages_without_stock = 0 if any(t["stock_status"] == "in_stock" for t in tiles) else pages_without_stock + 1
+            if pages_without_stock >= IN_STOCK_END_PAGES:
+                print(f"In-stock section over ({IN_STOCK_END_PAGES} pages with none in stock).", flush=True)
+                return products, page, None, start
     return products, max_pages, f"stopped at the {max_pages}-page limit; catalogue may be incomplete", start
