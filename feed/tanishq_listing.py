@@ -2,7 +2,8 @@
 
 Each listing request returns up to 200 product tiles, and every tile carries the
 site's own analytics data (SKU, name, price, category, brand, stock status...).
-So the full catalogue (~14k products) is about 70 requests, not one per product.
+So the full catalogue (~42.5k products incl. out of stock) is ~213 requests, and the
+in-stock section ~27, not one request per product.
 """
 import html
 import json
@@ -89,26 +90,152 @@ def parse_tiles(page_html: str) -> List[Dict[str, Any]]:
     return products
 
 
+# --- Proxy fallback -------------------------------------------------------------------
+# Tanishq's firewall refuses GitHub's servers. When FEED_PROXY_LIST is set (a GitHub
+# secret: one proxy per line, as Webshare lists them, `host:port:username:password`, or
+# full `http://user:pass@host:port` URLs), a blocked request is retried through the
+# proxies, rotating to the next one whenever a proxy is refused too. Once the direct
+# connection has been blocked in a run, the rest of the run goes through the proxies.
+# Credentials are never printed; proxies are referred to by number.
+
+def _parse_proxies(raw: str) -> List[str]:
+    out = []
+    for line in re.split(r"[\n,]+", raw or ""):
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if "://" in line:
+            out.append(line)
+            continue
+        parts = line.split(":")
+        if len(parts) == 4:
+            host, port, user, password = parts
+            out.append(f"http://{user}:{password}@{host}:{port}")
+        elif len(parts) == 2:
+            out.append(f"http://{line}")
+    return out
+
+
+class _Connection:
+    """Direct first; proxies after the first block. Tracks rough data used via proxies."""
+
+    def __init__(self) -> None:
+        self.proxies = _parse_proxies(_os.environ.get("FEED_PROXY_LIST", ""))
+        self.allow_proxy = bool(self.proxies) and _os.environ.get("FEED_USE_PROXY", "true").lower() != "false"
+        self.via_proxy = _os.environ.get("FEED_PROXY_FIRST", "").lower() == "true" and self.allow_proxy
+        self.next_proxy = random.randrange(len(self.proxies)) if self.proxies else 0
+        self.dead: set = set()
+        self.proxy_bytes = 0  # decoded bytes received through proxies
+        self.proxy_requests = 0
+        self.proxy_cap_bytes = int(float(_os.environ.get("FEED_PROXY_MAX_MB", 60)) * 1024 * 1024 * WIRE_RATIO)
+
+    def describe(self) -> str:
+        if not self.proxies:
+            return "direct only (no FEED_PROXY_LIST)"
+        if not self.allow_proxy:
+            return f"direct only ({len(self.proxies)} proxies available but not used in this mode)"
+        return f"direct, then {len(self.proxies)} proxies if blocked"
+
+    def proxy_usage(self) -> str:
+        mb = self.proxy_bytes / WIRE_RATIO / 1024 / 1024
+        return f"{self.proxy_requests} request(s) via proxy, ~{mb:.1f} MB of proxy data"
+
+    def pick(self) -> Optional[Tuple[int, str]]:
+        live = [i for i in range(len(self.proxies)) if i not in self.dead]
+        if not live:
+            return None
+        i = live[self.next_proxy % len(live)]
+        self.next_proxy += 1
+        return i, self.proxies[i]
+
+
+# Listing pages compress ~25x on the wire (3 MB of HTML -> ~100 KB), which is what proxy
+# providers bill. Used only to estimate data use.
+WIRE_RATIO = 25
+_conn: Optional[_Connection] = None
+
+
+def _connection() -> _Connection:
+    global _conn
+    if _conn is None:
+        _conn = _Connection()
+    return _conn
+
+
+def _is_block(resp: Any) -> bool:
+    return resp.status_code in (403, 429) or "Access Blocked" in resp.text[:5000]
+
+
 def _get_page(start: int, cgid: str) -> Tuple[str, int]:
     params = {"cgid": cgid, "start": start, "sz": PAGE_SIZE}
+    conn = _connection()
     last_error = ""
-    for attempt, wait in enumerate((0, *RETRY_WAITS)):
-        if wait:
-            print(f"  retrying page start={start} in {wait}s ({last_error})", flush=True)
-            time.sleep(wait)
+
+    if not conn.via_proxy:
+        for wait in (0, *RETRY_WAITS):
+            if wait:
+                # With proxies ready, don't sit out a block: switch over instead.
+                if conn.allow_proxy and "blocked" in last_error:
+                    break
+                print(f"  retrying page start={start} in {wait}s ({last_error})", flush=True)
+                time.sleep(wait)
+            try:
+                resp = curl_requests.get(GRID_URL, params=params, headers=HEADERS, impersonate="chrome", timeout=60)
+            except Exception as exc:  # noqa: BLE001 - network resets are common; retry
+                last_error = f"{type(exc).__name__}: {exc}"[:200]
+                continue
+            if _is_block(resp):
+                last_error = f"HTTP {resp.status_code} (blocked)"
+                continue
+            if resp.status_code >= 500:
+                last_error = f"HTTP {resp.status_code}"
+                continue
+            return resp.text, resp.status_code
+        if not conn.allow_proxy:
+            raise ListingBlocked(f"page start={start} failed after retries: {last_error}")
+        print(f"  direct connection {last_error or 'failing'}; switching to proxies for the rest of this run", flush=True)
+        conn.via_proxy = True
+
+    # Through the proxies: each refused proxy is set aside and the next one tried.
+    tries = 0
+    while tries < len(conn.proxies) * 2:
+        if conn.proxy_bytes >= conn.proxy_cap_bytes:
+            raise ListingBlocked(f"page start={start}: proxy data cap reached ({conn.proxy_usage()})")
+        picked = conn.pick()
+        if picked is None:
+            break
+        idx, url = picked
+        tries += 1
         try:
-            resp = curl_requests.get(GRID_URL, params=params, headers=HEADERS, impersonate="chrome", timeout=60)
-        except Exception as exc:  # noqa: BLE001 - network resets are common; retry
-            last_error = f"{type(exc).__name__}: {exc}"[:200]
+            resp = curl_requests.get(
+                GRID_URL, params=params, headers=HEADERS, impersonate="chrome", timeout=60,
+                proxies={"http": url, "https": url},
+            )
+        except Exception as exc:  # noqa: BLE001
+            last_error = f"proxy #{idx + 1}: {type(exc).__name__}"
+            print(f"  {last_error} failed to connect; trying another", flush=True)
+            if tries >= len(conn.proxies):
+                conn.dead.add(idx)
             continue
-        if resp.status_code in (403, 429) or "Access Blocked" in resp.text[:5000]:
-            last_error = f"HTTP {resp.status_code} (blocked)"
+        conn.proxy_requests += 1
+        conn.proxy_bytes += len(resp.content)
+        if _is_block(resp):
+            last_error = f"proxy #{idx + 1}: HTTP {resp.status_code} (blocked)"
+            print(f"  {last_error}; setting it aside", flush=True)
+            conn.dead.add(idx)
+            continue
+        if resp.status_code in (407,):
+            last_error = f"proxy #{idx + 1}: HTTP 407 (proxy login rejected - check FEED_PROXY_LIST)"
+            print(f"  {last_error}", flush=True)
+            conn.dead.add(idx)
             continue
         if resp.status_code >= 500:
-            last_error = f"HTTP {resp.status_code}"
+            last_error = f"proxy #{idx + 1}: HTTP {resp.status_code}"
+            time.sleep(5)
             continue
         return resp.text, resp.status_code
-    raise ListingBlocked(f"page start={start} failed after retries: {last_error}")
+    alive = len(conn.proxies) - len(conn.dead)
+    raise ListingBlocked(f"page start={start} failed via proxies ({alive} of {len(conn.proxies)} still usable): {last_error}")
 
 
 # Tanishq lists in-stock products first (~4.7k of ~42.5k, in the first ~24 pages). In

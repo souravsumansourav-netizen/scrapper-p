@@ -74,6 +74,10 @@ jobs:
           START: ${{ inputs.start || '0' }}
           CHAIN_STARTED: ${{ inputs.chain_started || '' }}
           MODE: ${{ inputs.mode || 'instock' }}
+          # Webshare (or other) proxy list, one per line host:port:user:pass. Used when Tanishq
+          # blocks GitHub's own connection. Empty secret = direct only.
+          FEED_PROXY_LIST: ${{ secrets.FEED_PROXY_LIST }}
+          FEED_PROXY_MAX_MB: 60
         run: python -m feed.run_feed --mode "$MODE" --start "$START" --chain-started "$CHAIN_STARTED"
 
       # Tanishq's firewall blocks a GitHub server after a while; a new run gets a different one

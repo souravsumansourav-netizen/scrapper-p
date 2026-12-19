@@ -20,6 +20,7 @@ import sys
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
+from feed import tanishq_listing
 from feed.tanishq_listing import fetch_catalog
 
 EXIT_BLOCKED = 2
@@ -200,6 +201,12 @@ def main() -> None:
         except Exception:  # noqa: BLE001 - `mode` column arrives with migration 0027
             run_id = client.table("tanishq_feed_runs").insert({"status": "running"}).execute().data[0]["id"]
 
+    # Proxies (if configured) are for the small in-stock refresh. The full read is ~8x
+    # bigger, so it only uses them when FEED_PROXY_FULL=true (keeps free proxy plans in budget).
+    if args.mode == "full" and os.environ.get("FEED_PROXY_FULL", "").lower() != "true":
+        os.environ["FEED_USE_PROXY"] = "false"
+    conn = tanishq_listing._connection()
+    print(f"Connection: {conn.describe()}")
     if args.start:
         print(f"Resuming at listing offset {args.start} (refresh began {chain_started}).")
     raw, pages, error, next_start = fetch_catalog(
@@ -223,6 +230,8 @@ def main() -> None:
           f"({dict(by_status)}), brands {dict(by_brand)}; skipped {sum(skipped.values())} {dict(skipped)}")
     if error:
         print(f"Stopped early: {error}")
+    if conn.proxy_requests:
+        print(f"Proxy use: {conn.proxy_usage()}")
 
     if args.dry_run:
         print(json.dumps(collections.Counter(p.get("category") for p in seen.values()).most_common(), indent=1))
@@ -269,7 +278,8 @@ def main() -> None:
                f"{counts['out_of_stock']} out of stock); {counts['new']} new, "
                f"{counts['ev_out_of_stock']} went out of stock, "
                f"{counts['ev_back_in_stock']} back in stock, {counts['ev_relisted']} relisted, {counts['price_change']} price changes, "
-               f"{counts['delisted']} delisted.")
+               f"{counts['delisted']} delisted."
+               + (f" Proxy use: {conn.proxy_usage()}." if conn.proxy_requests else ""))
     print(summary)
     path = os.environ.get("GITHUB_STEP_SUMMARY")
     if path:
