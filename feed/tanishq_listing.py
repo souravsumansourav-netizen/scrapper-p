@@ -125,6 +125,7 @@ class _Connection:
         self.via_proxy = _os.environ.get("FEED_PROXY_FIRST", "").lower() == "true" and self.allow_proxy
         self.next_proxy = random.randrange(len(self.proxies)) if self.proxies else 0
         self.dead: set = set()
+        self.strikes: Dict[int, int] = {}  # refusals per proxy; rotating proxies get a new IP each try
         self.proxy_bytes = 0  # decoded bytes received through proxies
         self.proxy_requests = 0
         self.proxy_cap_bytes = int(float(_os.environ.get("FEED_PROXY_MAX_MB", 60)) * 1024 * 1024 * WIRE_RATIO)
@@ -148,6 +149,10 @@ class _Connection:
         self.next_proxy += 1
         return i, self.proxies[i]
 
+
+# A proxy is set aside after this many refusals in a row. Rotating residential proxies come
+# out through a different home connection on each request, so one refusal says little.
+PROXY_STRIKES = 3
 
 # Listing pages compress ~25x on the wire (3 MB of HTML -> ~100 KB), which is what proxy
 # providers bill. Used only to estimate data use.
@@ -198,7 +203,8 @@ def _get_page(start: int, cgid: str) -> Tuple[str, int]:
 
     # Through the proxies: each refused proxy is set aside and the next one tried.
     tries = 0
-    while tries < len(conn.proxies) * 2:
+    max_tries = min(40, max(10, len(conn.proxies) * PROXY_STRIKES))
+    while tries < max_tries:
         if conn.proxy_bytes >= conn.proxy_cap_bytes:
             raise ListingBlocked(f"page start={start}: proxy data cap reached ({conn.proxy_usage()})")
         picked = conn.pick()
@@ -220,9 +226,14 @@ def _get_page(start: int, cgid: str) -> Tuple[str, int]:
         conn.proxy_requests += 1
         conn.proxy_bytes += len(resp.content)
         if _is_block(resp):
+            conn.strikes[idx] = conn.strikes.get(idx, 0) + 1
             last_error = f"proxy #{idx + 1}: HTTP {resp.status_code} (blocked)"
-            print(f"  {last_error}; setting it aside", flush=True)
-            conn.dead.add(idx)
+            if conn.strikes[idx] >= PROXY_STRIKES:
+                conn.dead.add(idx)
+                print(f"  {last_error}; refused {PROXY_STRIKES} times, setting it aside", flush=True)
+            else:
+                print(f"  {last_error}; trying again shortly", flush=True)
+            time.sleep(random.uniform(3, 7))
             continue
         if resp.status_code in (407,):
             last_error = f"proxy #{idx + 1}: HTTP 407 (proxy login rejected - check FEED_PROXY_LIST)"
@@ -233,6 +244,7 @@ def _get_page(start: int, cgid: str) -> Tuple[str, int]:
             last_error = f"proxy #{idx + 1}: HTTP {resp.status_code}"
             time.sleep(5)
             continue
+        conn.strikes[idx] = 0  # a success clears its record
         return resp.text, resp.status_code
     alive = len(conn.proxies) - len(conn.dead)
     raise ListingBlocked(f"page start={start} failed via proxies ({alive} of {len(conn.proxies)} still usable): {last_error}")
