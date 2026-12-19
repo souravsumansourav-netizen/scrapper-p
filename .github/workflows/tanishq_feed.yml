@@ -2,8 +2,8 @@ name: Tanishq Feed
 
 # Refreshes the Tanishq live feed in Supabase from the tanishq.co.in category listings.
 #   instock: only the in-stock section (~25 requests); 12:00 PM and 12:00 AM IST
-#   full:    the whole ~42.5k catalogue (~213 requests); once a day at 3:00 AM IST
-# Started by the Supabase pg_cron jobs in Creative Portal migrations 0026/0027; can also
+#   full:    the whole ~42.5k catalogue (~213 requests); weekly, Sunday 3:00 AM IST
+# Started by the Supabase pg_cron jobs in Creative Portal migrations 0026-0028; can also
 # be run by hand from the Actions tab.
 on:
   workflow_dispatch:
@@ -78,6 +78,8 @@ jobs:
           # blocks GitHub's own connection. Empty secret = direct only.
           FEED_PROXY_LIST: ${{ secrets.FEED_PROXY_LIST }}
           FEED_PROXY_MAX_MB: 60
+          # The full read (~213 pages, ~21 MB) also goes through the proxies; it runs weekly.
+          FEED_PROXY_FULL: 'true'
         run: python -m feed.run_feed --mode "$MODE" --start "$START" --chain-started "$CHAIN_STARTED"
 
       # Tanishq's firewall blocks a GitHub server after a while; a new run gets a different one
